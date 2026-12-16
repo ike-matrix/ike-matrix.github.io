@@ -13,7 +13,7 @@
  * Bump CACHE when a precached asset other than index.html changes, so the
  * install step re-fetches the shell and the activate step drops the old one.
  */
-const CACHE = "ike-shell-v3";
+const CACHE = "ike-shell-v4";
 const SHELL = [
   "./",
   "index.html",
