@@ -980,27 +980,78 @@ $("#importFile").addEventListener("change", e => {
 
 /* ---------- cloud sync (Supabase) ----------
    The app is offline-first: localStorage is the source of truth and every change
-   is saved there immediately. When signed in, changes also sync to Supabase.
+   is saved there immediately. When signed in, changes also sync to Supabase,
+   where each task is its own row in the `tasks` table (tags live in `tags`).
 
    Sync is a three-way merge against a base snapshot (ike.base = the state as of
    the last successful sync). Creates, deletions, disjoint edits, completions,
    reorders and tag changes all merge silently. The only cases that ask the user
    anything are: the SAME field edited on both sides, and a task edited on one
-   side but deleted on the other. Pushes use compare-and-swap so a write can never
-   clobber a cloud change it hasn't seen. Left empty, the app stays local-only. */
+   side but deleted on the other.
+
+   Pull is incremental: only rows changed since the last pull are fetched and
+   folded into a local mirror of the cloud (ike.cloudMirror). Push sends only the
+   tasks that differ from that mirror, through the push_changes() database
+   function, which checks each row's revision (compare-and-swap) so a write can
+   never clobber a cloud change it hasn't seen. Deletes are soft (deleted_at) so
+   other devices find out about them. Left empty, the app stays local-only. */
 const SUPABASE_URL = "https://zrvjeydqtzccxwvnhvmn.supabase.co";
 const SUPABASE_KEY = "sb_publishable_fGgTsHwFA--YgUNZPC1Ykg_aYGHaWt8";
-const SYNC_KEY = "ike.lastSyncedAt";   // Supabase updated_at token of the copy we last synced
 const BASE_KEY = "ike.base";           // common-ancestor snapshot for three-way merge
+const MIRROR_KEY = "ike.cloudMirror";  // last-seen cloud copy: { tasks: {id: {...task, _rev, _deleted}}, tags: [] }
+const CURSOR_KEY = "ike.pullCursor";   // newest server_updated_at seen
+const PULL_OVERLAP_MS = 2 * 60 * 1000; // re-read a little behind the cursor so no late commit is missed
+localStorage.removeItem("ike.lastSyncedAt");   // token from the old single-row sync
 
-let sb = null, sbUser = null, syncDirty = false, pushTimer = null, pulling = false;
+let sb = null, sbUser = null, syncDirty = false, pushTimer = null, pulling = false, pushing = false;
 let retryDelay = 0, retryTimer = null, syncDlgOpen = false, pendingMerge = null;
 
 /* --- snapshot + validity helpers --- */
+const TASK_FIELDS = ["id", "title", "notes", "urgent", "important", "starred", "deadline",
+                     "tag", "parentId", "order", "createdAt", "updatedAt", "completedAt"];
+const normIso = v => v ? new Date(v).toISOString() : null;
+function canonTask(t) {
+  return [t.id, t.title ?? "", t.notes ?? "", t.urgent ?? null, t.important ?? null, !!t.starred,
+          t.deadline || null, t.tag || null, t.parentId || null, t.order || 0,
+          normIso(t.createdAt), normIso(t.updatedAt), normIso(t.completedAt)];
+}
+const sameTask = (a, b) => JSON.stringify(canonTask(a)) === JSON.stringify(canonTask(b));
+function canonTags(tags) {
+  return JSON.stringify((tags || []).map(t => [t.name, t.color]).sort((a, b) => a[0] < b[0] ? -1 : 1));
+}
+function canonState(s) {
+  return JSON.stringify([s.tasks.map(canonTask).sort((a, b) => a[0] < b[0] ? -1 : 1), canonTags(s.tags)]);
+}
 function validState(s) { return !!s && s.version === 1 && Array.isArray(s.tasks) && Array.isArray(s.tags); }
-function sameState(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+function sameState(a, b) { return canonState(a) === canonState(b); }
 function saveBase(s) { localStorage.setItem(BASE_KEY, JSON.stringify(s)); }
 function loadBase() { try { const b = JSON.parse(localStorage.getItem(BASE_KEY)); return validState(b) ? b : null; } catch (e) { return null; } }
+function loadMirror() {
+  try { const m = JSON.parse(localStorage.getItem(MIRROR_KEY)); if (m && m.tasks && Array.isArray(m.tags)) return m; } catch (e) {}
+  return { tasks: {}, tags: [] };
+}
+function saveMirror(m) { localStorage.setItem(MIRROR_KEY, JSON.stringify(m)); }
+function clearSyncMeta() { [BASE_KEY, MIRROR_KEY, CURSOR_KEY].forEach(k => localStorage.removeItem(k)); }
+// the cloud's current state, as last seen
+function mirrorState(m) {
+  const tasks = Object.values(m.tasks).filter(t => !t._deleted).map(t => {
+    const o = {}; TASK_FIELDS.forEach(f => o[f] = t[f] ?? null); o.notes = o.notes ?? ""; o.starred = !!o.starred; o.order = o.order || 0;
+    return o;
+  });
+  return { version: 1, tasks, tags: m.tags.map(t => ({ name: t.name, color: t.color })) };
+}
+// database row <-> app task
+function rowToTask(r) {
+  return { id: r.id, title: r.title, notes: r.notes ?? "", urgent: r.urgent, important: r.important,
+    starred: !!r.starred, deadline: r.deadline, tag: r.tag, parentId: r.parent_id, order: r.sort_order || 0,
+    createdAt: normIso(r.created_at), updatedAt: normIso(r.updated_at), completedAt: normIso(r.completed_at) };
+}
+function taskToRow(t, expectedRev, deleted) {
+  return { id: t.id, expected_rev: expectedRev ?? null, deleted: !!deleted, title: t.title ?? "", notes: t.notes ?? "",
+    urgent: t.urgent ?? null, important: t.important ?? null, starred: !!t.starred, deadline: t.deadline || null,
+    tag: t.tag || null, parent_id: t.parentId || null, sort_order: t.order || 0,
+    created_at: t.createdAt || null, updated_at: t.updatedAt || null, completed_at: t.completedAt || null };
+}
 const idMap = arr => new Map((arr || []).map(t => [t.id, t]));
 const maxStamp = (a, b) => (a || "") >= (b || "") ? (a || b || null) : (b || null);
 
@@ -1116,10 +1167,9 @@ function applyTentative() { commitMerge(assembleTasks(null)); }
 // finalize with the user's (or default) choices, then push the merged result up
 async function finalizeMerge(choices) {
   if (!pendingMerge) return;
-  const cloudStamp = pendingMerge.cloudStamp;
   commitMerge(assembleTasks(choices));
   pendingMerge = null;
-  await pushNow(cloudStamp);
+  await pushNow();
 }
 
 /* --- push (compare-and-swap) + retry --- */
@@ -1136,59 +1186,107 @@ function scheduleRetry() {
   clearTimeout(retryTimer);
   retryTimer = setTimeout(() => pushNow(), retryDelay);
 }
-async function pushNow(expected) {
+async function pushNow() {
   if (!sb || !sbUser) return;
+  if (pushing || pulling || syncDlgOpen) { scheduleRetry(); return; }
   clearTimeout(pushTimer);
-  const stamp = iso();
-  const known = expected != null ? expected : localStorage.getItem(SYNC_KEY);
-  let res;
-  if (known == null) {   // no cloud row known yet → insert
-    res = await sb.from("matrix_state")
-      .insert({ user_id: sbUser.id, data: state, updated_at: stamp }).select("updated_at");
-  } else {               // update only if the cloud is still at the version we merged from
-    res = await sb.from("matrix_state").update({ data: state, updated_at: stamp })
-      .eq("user_id", sbUser.id).eq("updated_at", known).select("updated_at");
+  const mirror = loadMirror();
+  if (!localStorage.getItem(CURSOR_KEY)) return pullMerge();   // never pulled on this device → merge first
+
+  // only what differs from the cloud copy we last saw
+  const rows = [];
+  const here = new Set();
+  for (const t of state.tasks) {
+    here.add(t.id);
+    const m = mirror.tasks[t.id];
+    if (!m || m._deleted || !sameTask(m, t)) rows.push(taskToRow(t, m ? m._rev : null, false));
   }
-  const { data, error } = res;
+  for (const [id, m] of Object.entries(mirror.tasks))
+    if (!m._deleted && !here.has(id)) rows.push(taskToRow(m, m._rev, true));
+  const tagsChanged = canonTags(state.tags) !== canonTags(mirror.tags);
+
+  if (!rows.length && !tagsChanged) { markSynced(); return; }
+
+  pushing = true;
+  let data, error;
+  try {
+    ({ data, error } = await sb.rpc("push_changes",
+      { p_tasks: rows, p_tags: tagsChanged ? state.tags.map(t => ({ name: t.name, color: t.color })) : null }));
+  } catch (e) { error = e; }
+  pushing = false;
   if (error) {
-    if (error.code === "23505") return pullMerge();   // row already exists → merge instead
     scheduleRetry();
     flash("Offline — saved on this device, will sync when back online.");
     return;
   }
-  if (!data || !data.length) return pullMerge();       // compare-and-swap miss: cloud moved → merge
+  if (!data || !data.ok) {                     // compare-and-swap miss: those rows moved in the cloud → merge
+    await refreshRows(data && data.conflicts);
+    return pullMerge();
+  }
+
+  // the cloud now holds exactly what we sent; record the new revisions
+  const sent = new Map(rows.map(r => [r.id, r]));
+  for (const r of data.rows || []) {
+    const t = rowToTask(sent.get(r.id));
+    mirror.tasks[r.id] = { ...t, _rev: r.rev, _deleted: !!r.deleted };
+  }
+  if (tagsChanged) mirror.tags = state.tags.map(t => ({ name: t.name, color: t.color }));
+  saveMirror(mirror);
+  markSynced();
+}
+// re-read specific rows straight from the cloud (after a compare-and-swap miss)
+async function refreshRows(ids) {
+  if (!ids || !ids.length) return;
+  const { data: rows, error } = await sb.from("tasks").select("*").in("id", ids);
+  if (error) return;
+  const mirror = loadMirror();
+  const found = new Set();
+  for (const r of rows) { found.add(r.id); mirror.tasks[r.id] = { ...rowToTask(r), _rev: r.rev, _deleted: !!r.deleted_at }; }
+  ids.forEach(id => { if (!found.has(id)) delete mirror.tasks[id]; });   // gone from the cloud entirely
+  saveMirror(mirror);
+}
+function markSynced() {
   syncDirty = false;
   retryDelay = 0;
   clearTimeout(retryTimer);
   saveBase(state);
-  localStorage.setItem(SYNC_KEY, data[0].updated_at);
 }
 
 /* --- pull + merge --- */
 async function pullMerge() {
-  if (!sb || !sbUser || pulling || syncDlgOpen) return;
+  if (!sb || !sbUser || pulling || pushing || syncDlgOpen) return;
   pulling = true;
-  let row, error;
+  const mirror = loadMirror();
+  const cursor = localStorage.getItem(CURSOR_KEY);
+  let rows, tags, error;
   try {
-    ({ data: row, error } = await sb.from("matrix_state").select("data, updated_at").maybeSingle());
+    let q = sb.from("tasks").select("*").order("server_updated_at", { ascending: true });
+    if (cursor) q = q.gt("server_updated_at", new Date(Date.parse(cursor) - PULL_OVERLAP_MS).toISOString());
+    ({ data: rows, error } = await q);
+    if (!error) ({ data: tags, error } = await sb.from("tags").select("name, color"));
   } catch (e) { pulling = false; scheduleRetry(); return; }
   if (error) { pulling = false; flash("Sync error: " + error.message); return; }
-  if (!row) {                                          // nothing in the cloud yet
-    pulling = false;
-    if (state.tasks.length) await pushNow();
-    else { localStorage.removeItem(SYNC_KEY); localStorage.removeItem(BASE_KEY); }
-    return;
+
+  // fold the changed rows into the mirror (ignore anything we already have at that revision)
+  let newest = cursor;
+  for (const r of rows) {
+    const m = mirror.tasks[r.id];
+    if (!m || r.rev > m._rev) mirror.tasks[r.id] = { ...rowToTask(r), _rev: r.rev, _deleted: !!r.deleted_at };
+    if (!newest || r.server_updated_at > newest) newest = r.server_updated_at;
   }
-  const cloud = row.data;
-  if (!validState(cloud)) { pulling = false; flash("Sync: cloud copy looks invalid — ignored."); return; }
-  if (sameState(cloud, state)) {                       // already identical → just remember the token
-    saveBase(state);
-    localStorage.setItem(SYNC_KEY, row.updated_at);
+  mirror.tags = tags || [];
+  saveMirror(mirror);
+  if (newest) localStorage.setItem(CURSOR_KEY, newest);
+  else localStorage.setItem(CURSOR_KEY, new Date(0).toISOString());   // empty cloud: still counts as pulled
+
+  const cloud = mirrorState(mirror);
+  if (sameState(cloud, state)) {                       // already identical
     pulling = false;
+    markSynced();
     return;
   }
   const base = loadBase() || { version: 1, tasks: [], tags: [] };   // no ancestor → union merge (e.g. first sign-in)
-  pendingMerge = { ...mergeStates(base, state, cloud), cloudStamp: row.updated_at };
+  pendingMerge = mergeStates(base, state, cloud);
   applyTentative();                                    // reflect incoming changes right away
   pulling = false;
   if (pendingMerge.conflicts.length) openConflictDlg();
@@ -1299,8 +1397,7 @@ async function initSync() {
   $("#signOutBtn").addEventListener("click", async () => {
     if (syncDirty) await pushNow();
     await sb.auth.signOut();
-    localStorage.removeItem(SYNC_KEY);
-    localStorage.removeItem(BASE_KEY);
+    clearSyncMeta();
     $("#authDlg").close();
     flash("Signed out. Tasks stay on this device.");
   });
